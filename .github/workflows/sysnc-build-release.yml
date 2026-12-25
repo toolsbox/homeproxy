@@ -1,0 +1,278 @@
+
+name: HomeProxy Auto Sync Build Release
+
+on:
+  # 每天 UTC 02:17 自动运行
+  schedule:
+    - cron: '17 2 * * *'
+
+  # 支持手动运行
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: 'Force build even if upstream has no changes'
+        required: true
+        type: boolean
+        default: false
+
+# 默认不授予权限
+permissions: {}
+
+jobs:
+
+  # ==========================================
+  # Job 1: 检查并同步官方源码
+  # ==========================================
+  sync:
+    name: Sync Upstream Source
+    runs-on: ubuntu-24.04
+
+    permissions:
+      contents: write
+
+    outputs:
+      changed: ${{ steps.sync.outputs.changed }}
+      source_sha: ${{ steps.sync.outputs.source_sha }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Check upstream updates
+        id: sync
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          UPSTREAM="https://github.com/immortalwrt/homeproxy.git"
+
+          echo "Fetching upstream source..."
+
+          git remote add upstream "$UPSTREAM"
+          git fetch upstream master
+
+          UPSTREAM_SHA=$(git rev-parse upstream/master)
+
+          echo "Upstream commit: $UPSTREAM_SHA"
+
+          # 检查是否存在上次同步分支
+          if git ls-remote --exit-code --heads \
+            origin homeproxy-upstream >/dev/null 2>&1; then
+
+            git fetch origin \
+              refs/heads/homeproxy-upstream:refs/remotes/origin/homeproxy-upstream
+
+            OLD_SHA=$(git rev-parse origin/homeproxy-upstream)
+
+          else
+            OLD_SHA=""
+          fi
+
+          # 判断源码是否发生变化
+          if [ "$OLD_SHA" = "$UPSTREAM_SHA" ]; then
+            echo "No upstream updates."
+
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Upstream source updated."
+
+            # 更新专用源码分支
+            git push --force origin \
+              "$UPSTREAM_SHA:refs/heads/homeproxy-upstream"
+
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "source_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+
+  # ==========================================
+  # Job 2: 构建 HomeProxy APK
+  # ==========================================
+  build:
+    name: Build HomeProxy APK
+    needs: sync
+
+    if: >-
+      needs.sync.outputs.changed == 'true' ||
+      inputs.force_build == true
+
+    runs-on: ubuntu-24.04
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout upstream source
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.sync.outputs.source_sha }}
+          fetch-depth: 1
+
+      # 下载 APK Tools
+      - name: Checkout APK Tools
+        uses: actions/checkout@v6
+        with:
+          repository: alpinelinux/apk-tools
+          path: apk-tools
+          fetch-depth: 0
+          ref: b5a31c0d865342ad80be10d68f1bb3d3ad9b0866
+
+      # 下载 LuCI 源码
+      - name: Checkout LuCI
+        uses: actions/checkout@v6
+        with:
+          repository: openwrt/luci
+          path: po2lmo
+          sparse-checkout: modules/luci-base/src
+
+      # 安装编译依赖
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo rm -rf /var/lib/man-db/auto-update
+
+          sudo apt-get update -qq
+
+          sudo apt-get install -y \
+            build-essential \
+            curl \
+            fakeroot \
+            libssl-dev \
+            lua5.1 \
+            meson \
+            ninja-build
+
+      # 编译 APK Tools
+      - name: Build APK Tools
+        working-directory: apk-tools
+        run: |
+          meson setup build \
+            -Db_lto=true \
+            -Dcompressed-help=false \
+            -Ddocs=disabled \
+            -Dhelp=enabled \
+            -Dlua_version=5.1 \
+            -Ddefault_library=static \
+            -Durl_backend=wget \
+            -Dzstd=false \
+            -Dpython=disabled \
+            -Dtests=disabled \
+            -Dcrypto_backend=openssl
+
+          ninja -C build
+
+          sudo meson install -C build --strip
+
+      # 编译 po2lmo
+      - name: Build po2lmo
+        working-directory: po2lmo/modules/luci-base/src
+        run: |
+          make po2lmo
+
+          sudo install -m0755 -s \
+            po2lmo /usr/local/bin/po2lmo
+
+      # 构建 HomeProxy APK
+      - name: Build HomeProxy APK
+        run: |
+          fakeroot bash .github/build-ipk.sh apk snapshot
+
+      # 整理构建结果
+      - name: Prepare release files
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p dist
+
+          shopt -s nullglob
+
+          APK_FILES=(.github/*.apk)
+
+          if [ ${#APK_FILES[@]} -eq 0 ]; then
+            echo "No APK files found!"
+            exit 1
+          fi
+
+          cp "${APK_FILES[@]}" dist/
+
+          cd dist
+
+          sha256sum *.apk > SHA256SUMS
+
+          ls -lh
+
+      # 上传构建产物，供下一个 Job 使用
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: homeproxy-apk
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  # ==========================================
+  # Job 3: 发布 GitHub Release
+  # ==========================================
+  release:
+    name: Publish GitHub Release
+
+    needs:
+      - sync
+      - build
+
+    if: >-
+      needs.build.result == 'success'
+
+    runs-on: ubuntu-24.04
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download APK artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: homeproxy-apk
+          path: dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.sync.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+
+          # 创建唯一版本标签
+          TAG="homeproxy-$(date -u +'%Y%m%d-%H%M%S')-${SOURCE_SHA:0:7}-run${GITHUB_RUN_NUMBER}"
+
+          TITLE="HomeProxy $(date -u +'%Y-%m-%d')"
+
+          echo "Publishing release: $TAG"
+
+          # 发布 APK 和 SHA256 校验文件
+          gh release create "$TAG" \
+            dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$TITLE" \
+            --notes "HomeProxy automatic build.
+
+          Upstream repository:
+          https://github.com/immortalwrt/homeproxy
+
+          Upstream commit:
+          $SOURCE_SHA
+
+          Build run:
+          $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+          Package architecture: noarch
+
+          SHA256SUMS is included for integrity verification." \
+            --target "$SOURCE_SHA"
+
+          echo "Release published successfully!"
