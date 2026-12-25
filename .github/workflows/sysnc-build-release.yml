@@ -29,7 +29,6 @@ jobs:
 
     permissions:
       contents: write
-      workflows: write
 
     outputs:
       changed: ${{ steps.sync.outputs.changed }}
@@ -78,8 +77,13 @@ jobs:
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             echo "Upstream source updated."
-
-            # 更新专用源码分支
+            
+            git worktree add /tmp/homeproxy-sync "$UPSTREAM_SHA"
+            rm -rf /tmp/homeproxy-sync/.github/workflows
+            git -C /tmp/homeproxy-sync add -A
+            TREE=$(git -C /tmp/homeproxy-sync write-tree)
+            COMMIT=$(printf '%s\n' "Sync HomeProxy upstream $UPSTREAM_SHA" | git -C /tmp/homeproxy-sync commit-tree "$TREE" \
+          -p "$UPSTREAM_SHA")
             git push --force origin \
               "$UPSTREAM_SHA:refs/heads/homeproxy-upstream"
 
