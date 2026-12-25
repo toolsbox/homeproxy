@@ -58,14 +58,16 @@ jobs:
 
           echo "Upstream commit: $UPSTREAM_SHA"
 
-          # 检查上次同步的 Git Tag
+          # 检查上次同步的版本
           if git ls-remote --exit-code --tags origin \
             refs/tags/homeproxy-upstream >/dev/null 2>&1; then
 
             git fetch origin \
               refs/tags/homeproxy-upstream:refs/tags/homeproxy-upstream
 
-            OLD_SHA=$(git rev-parse refs/tags/homeproxy-upstream)
+            OLD_SHA=$(git for-each-ref \
+              --format='%(contents)' \
+              refs/tags/homeproxy-upstream | tr -d '\n')
 
           else
             OLD_SHA=""
@@ -73,22 +75,48 @@ jobs:
 
           echo "Previous commit: ${OLD_SHA:-none}"
 
-          # 比较上游版本
+          # 判断上游是否更新
           if [ "$OLD_SHA" = "$UPSTREAM_SHA" ]; then
 
             echo "No upstream updates."
-
             echo "changed=false" >> "$GITHUB_OUTPUT"
 
           else
 
             echo "New upstream version detected."
 
-            # 使用 Tag 记录当前官方版本
-            git tag -f homeproxy-upstream "$UPSTREAM_SHA"
+            # 配置 Git 身份
+            git config --global user.name "GitHub Actions"
+            git config --global user.email \
+              "github-actions[bot]@users.noreply.github.com"
 
+            # 创建官方源码临时工作目录
+            git worktree add --detach \
+              /tmp/homeproxy-sync "$UPSTREAM_SHA"
+
+            # 删除官方 Actions 工作流
+            rm -rf /tmp/homeproxy-sync/.github/workflows
+
+            # 保留官方 build-ipk.sh
+            git -C /tmp/homeproxy-sync add -A
+
+            # 创建不包含父提交的独立源码 Commit
+            TREE=$(git -C /tmp/homeproxy-sync write-tree)
+
+            SYNC_COMMIT=$(printf '%s\n' \
+              "HomeProxy clean source $UPSTREAM_SHA" |
+              git -C /tmp/homeproxy-sync commit-tree "$TREE")
+
+            echo "Clean source commit: $SYNC_COMMIT"
+
+            # 创建带有官方 SHA 信息的 Annotated Tag
+            git tag -a -f homeproxy-upstream \
+              "$SYNC_COMMIT" \
+              -m "$UPSTREAM_SHA"
+
+            # 推送 Tag
             git push origin \
-              refs/tags/homeproxy-upstream \
+              refs/tags/homeproxy-upstream:refs/tags/homeproxy-upstream \
               --force
 
             echo "changed=true" >> "$GITHUB_OUTPUT"
@@ -97,7 +125,7 @@ jobs:
 
           echo "source_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
 
-          echo "Upstream check completed."
+          echo "Upstream synchronization completed."
 
   # ==========================================
   # Job 2: 构建 HomeProxy APK
